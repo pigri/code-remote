@@ -1,7 +1,10 @@
 package session
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,6 +44,8 @@ type convCopy struct {
 type copyEntry struct {
 	rel, src, dst string
 	mode          fs.FileMode
+	// dropBridge marks a transcript, copied without its bridge-session lines.
+	dropBridge bool
 }
 
 // plainName reports whether name is one path element that stays where it is
@@ -85,7 +90,7 @@ func (c *convCopy) add(src, dst, slug, conv string) error {
 			case d.IsDir():
 				return c.addDir(src, dst, r)
 			case d.Type().IsRegular():
-				return c.addFile(src, dst, r)
+				return c.addFile(src, dst, r, false)
 			}
 			return fmt.Errorf("not copying %s: not a regular file", r)
 		})
@@ -95,7 +100,7 @@ func (c *convCopy) add(src, dst, slug, conv string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return c.addFile(src, dst, filepath.Join(rel, conv+".jsonl"))
+	return c.addFile(src, dst, filepath.Join(rel, conv+".jsonl"), true)
 }
 
 // missing reports whether err from a stat says the path is not there, or
@@ -131,13 +136,14 @@ func (c *convCopy) addDir(src, dst, rel string) error {
 	default:
 		return nil
 	}
-	c.dirs = append(c.dirs, copyEntry{rel, from, to, sfi.Mode().Perm()})
+	c.dirs = append(c.dirs, copyEntry{rel: rel, src: from, dst: to, mode: sfi.Mode().Perm()})
 	return nil
 }
 
 // addFile plans file rel of src for a target that lacks it, or has other
-// content or another type there, which is displaced.
-func (c *convCopy) addFile(src, dst, rel string) error {
+// content or another type there, which is displaced. With dropBridge the file
+// is a transcript, copied without its bridge-session lines.
+func (c *convCopy) addFile(src, dst, rel string, dropBridge bool) error {
 	from, to := filepath.Join(src, rel), filepath.Join(dst, rel)
 	sfi, err := os.Lstat(from)
 	if err != nil {
@@ -146,8 +152,9 @@ func (c *convCopy) addFile(src, dst, rel string) error {
 	if !sfi.Mode().IsRegular() {
 		return fmt.Errorf("not copying %s: not a regular file", rel)
 	}
+	f := copyEntry{rel: rel, src: from, dst: to, mode: sfi.Mode().Perm(), dropBridge: dropBridge}
 	if _, err := os.Lstat(to); !missing(err) {
-		same, err := sameFile(from, to)
+		same, err := sameFile(f)
 		if err != nil {
 			return err
 		}
@@ -156,27 +163,32 @@ func (c *convCopy) addFile(src, dst, rel string) error {
 		}
 		c.displaceOnce(rel, to)
 	}
-	c.files = append(c.files, copyEntry{rel, from, to, sfi.Mode().Perm()})
+	c.files = append(c.files, f)
 	return nil
 }
 
-// sameFile reports whether to is a regular file with the content of from.
-func sameFile(from, to string) (bool, error) {
-	sfi, err := os.Lstat(from)
+// sameFile reports whether f.dst is a regular file with the content that
+// copying f puts there.
+func sameFile(f copyEntry) (bool, error) {
+	sfi, err := os.Lstat(f.src)
 	if err != nil {
 		return false, err
 	}
-	switch dfi, err := os.Lstat(to); {
+	switch dfi, err := os.Lstat(f.dst); {
 	case err != nil:
 		return false, err
-	case !dfi.Mode().IsRegular() || dfi.Size() != sfi.Size():
+	case !dfi.Mode().IsRegular():
+		return false, nil
+	case f.dropBridge:
+		return sameFiltered(f.src, f.dst)
+	case dfi.Size() != sfi.Size():
 		return false, nil
 	}
-	a, err := os.ReadFile(from)
+	a, err := os.ReadFile(f.src)
 	if err != nil {
 		return false, err
 	}
-	b, err := os.ReadFile(to)
+	b, err := os.ReadFile(f.dst)
 	if err != nil {
 		return false, err
 	}
@@ -401,6 +413,71 @@ func (c *convCopy) run() (undo func(), err error) {
 // beforePublish runs just before copyFile puts a file in place; a test seam.
 var beforePublish = func(dst string) {}
 
+// bridgeType is the type of a transcript line that records a remote-control
+// bridge and the account that owns it. Claude resuming a transcript that holds
+// one owned by another account stops to ask which account to use, so a move
+// to another profile leaves these lines out; the fork registers a new bridge.
+const bridgeType = "bridge-session"
+
+// bridgeMark is cheap to look for: a line without it cannot be a
+// bridge-session line, so only the few with it are parsed.
+var bridgeMark = []byte(bridgeType)
+
+// dropBridgeLines copies transcript r to w without its bridge-session lines.
+// Every other line, one that is not JSON included, is kept as it is.
+func dropBridgeLines(r io.Reader, w io.Writer) error {
+	br := bufio.NewReaderSize(r, 1<<16)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 && !isBridgeLine(line) {
+			if _, werr := w.Write(line); werr != nil {
+				return werr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// isBridgeLine reports whether line is JSON whose type is bridge-session.
+func isBridgeLine(line []byte) bool {
+	if !bytes.Contains(line, bridgeMark) {
+		return false
+	}
+	var head struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(line, &head) == nil && head.Type == bridgeType
+}
+
+// sameFiltered reports whether dst holds transcript src without its
+// bridge-session lines. Both are streamed through a hash.
+func sameFiltered(src, dst string) (bool, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return false, err
+	}
+	defer in.Close()
+	want := sha256.New()
+	if err := dropBridgeLines(in, want); err != nil {
+		return false, err
+	}
+	out, err := os.Open(dst)
+	if err != nil {
+		return false, err
+	}
+	defer out.Close()
+	got := sha256.New()
+	if _, err := io.Copy(got, out); err != nil {
+		return false, err
+	}
+	return bytes.Equal(want.Sum(nil), got.Sum(nil)), nil
+}
+
 // copyFile copies f with its mode. It writes a temp file beside f.dst and
 // links it into place, which never replaces a file, so f.dst is never partial
 // or overwritten. A file already at f.dst is kept when it has the same
@@ -416,7 +493,11 @@ func copyFile(f copyEntry) (created bool, err error) {
 		return false, err
 	}
 	defer os.Remove(tmp.Name())
-	_, err = io.Copy(tmp, in)
+	if f.dropBridge {
+		err = dropBridgeLines(in, tmp)
+	} else {
+		_, err = io.Copy(tmp, in)
+	}
 	if err == nil {
 		err = tmp.Chmod(f.mode)
 	}
@@ -431,7 +512,7 @@ func copyFile(f copyEntry) (created bool, err error) {
 	}
 	beforePublish(f.dst)
 	if err := os.Link(tmp.Name(), f.dst); errors.Is(err, fs.ErrExist) {
-		same, err := sameFile(f.src, f.dst)
+		same, err := sameFile(f)
 		if err == nil && !same {
 			err = errDiffers
 		}

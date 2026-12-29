@@ -910,3 +910,103 @@ func TestFailedMoveLaunch(t *testing.T) {
 		})
 	}
 }
+
+// bridgeLine is a transcript line recording a remote-control bridge and the
+// account that owns it.
+const bridgeLine = `{"type":"bridge-session","sessionId":"s","bridgeSessionId":"cse_1","ownerAccountUuid":"a","ownerOrganizationUuid":"o"}` + "\n"
+
+func TestCopyConvDropsBridgeLinesFromTheTranscript(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	log := filepath.Join("projects", "repo", convX+".jsonl")
+	user := `{"type":"user","message":{"content":"the word \"bridge-session\" in a message"}}` + "\n"
+	bad := "not json {\n"
+	last := `{"type":"assistant"}`
+	writeConv(t, src, convFiles{log: user + bridgeLine + bad + bridgeLine + last}, nil)
+	if _, err := copyConv(t, src, dst, "repo", convX); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := user + bad + last; string(got) != want {
+		t.Errorf("target transcript = %q, want %q", got, want)
+	}
+}
+
+func TestCopyConvKeepsBridgeLinesInTheSidecar(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	files := sidecarConv(convX)
+	sub := filepath.Join("projects", "repo", convX, "subagents", "agent-1.jsonl")
+	files[sub] = bridgeLine
+	writeConv(t, src, files, nil)
+	if _, err := copyConv(t, src, dst, "repo", convX); err != nil {
+		t.Fatal(err)
+	}
+	if got := tree(t, dst)[sub]; got != bridgeLine {
+		t.Errorf("sidecar file = %q, want it copied as it is", got)
+	}
+}
+
+func TestCopyConvTwiceWithBridgeLinesMovesNothingAside(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	log := filepath.Join("projects", "repo", convX+".jsonl")
+	writeConv(t, src, convFiles{log: `{"type":"user"}` + "\n" + bridgeLine}, nil)
+	if _, err := copyConv(t, src, dst, "repo", convX); err != nil {
+		t.Fatal(err)
+	}
+	c, err := planCopy(src, dst, "repo", convX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.run(); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if c.asided != 0 || c.asideDir != "" {
+		t.Errorf("asided %d into %q, want the first copy taken as the same", c.asided, c.asideDir)
+	}
+}
+
+func TestCopyConvMovesAnUnfilteredTranscriptAside(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	log := filepath.Join("projects", "repo", convX+".jsonl")
+	raw := `{"type":"user"}` + "\n" + bridgeLine
+	writeConv(t, src, convFiles{log: raw}, nil)
+	writeConv(t, dst, convFiles{log: raw}, nil)
+	c, err := planCopy(src, dst, "repo", convX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.run(); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := tree(t, dst)[log]; got != `{"type":"user"}`+"\n" {
+		t.Errorf("target = %q, want the filtered transcript", got)
+	}
+	if got := tree(t, c.asideDir)[log]; got != raw {
+		t.Errorf("aside = %q, want the unfiltered copy that was there", got)
+	}
+}
+
+func TestCopyConvAcceptsAFilteredTranscriptThatAppears(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	log := filepath.Join("projects", "repo", convX+".jsonl")
+	writeConv(t, src, convFiles{log: `{"type":"user"}` + "\n" + bridgeLine}, nil)
+	c, err := planCopy(src, dst, "repo", convX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := beforePublish
+	t.Cleanup(func() { beforePublish = orig })
+	beforePublish = func(to string) {
+		if to == filepath.Join(dst, log) {
+			writeConv(t, dst, convFiles{log: `{"type":"user"}` + "\n"}, nil)
+		}
+	}
+	if _, err := c.run(); err != nil {
+		t.Fatalf("run with the same filtered copy appearing: %v", err)
+	}
+	if c.asided != 0 {
+		t.Errorf("asided %d, want the copy that appeared taken as the same", c.asided)
+	}
+}
