@@ -910,3 +910,59 @@ func TestFailedMoveLaunch(t *testing.T) {
 		})
 	}
 }
+
+// bridgeLine is a transcript line recording a remote-control bridge and the
+// account that owns it.
+const bridgeLine = `{"type":"bridge-session","sessionId":"s","bridgeSessionId":"cse_1","ownerAccountUuid":"a","ownerOrganizationUuid":"o"}` + "\n"
+
+func TestCopyConvDropsBridgeLinesFromTheTranscript(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	log := filepath.Join("projects", "repo", convX+".jsonl")
+	user := `{"type":"user","message":{"content":"the word \"bridge-session\" in a message"}}` + "\n"
+	bad := "not json {\n"
+	last := `{"type":"assistant"}`
+	writeConv(t, src, convFiles{log: user + bridgeLine + bad + bridgeLine + last}, nil)
+	if _, err := copyConv(t, src, dst, "repo", convX); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := user + bad + last; string(got) != want {
+		t.Errorf("target transcript = %q, want %q", got, want)
+	}
+}
+
+func TestCopyConvKeepsBridgeLinesInTheSidecar(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	files := sidecarConv(convX)
+	sub := filepath.Join("projects", "repo", convX, "subagents", "agent-1.jsonl")
+	files[sub] = bridgeLine
+	writeConv(t, src, files, nil)
+	if _, err := copyConv(t, src, dst, "repo", convX); err != nil {
+		t.Fatal(err)
+	}
+	if got := tree(t, dst)[sub]; got != bridgeLine {
+		t.Errorf("sidecar file = %q, want it copied as it is", got)
+	}
+}
+
+func TestCopyConvTwiceWithBridgeLinesMovesNothingAside(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	log := filepath.Join("projects", "repo", convX+".jsonl")
+	writeConv(t, src, convFiles{log: `{"type":"user"}` + "\n" + bridgeLine}, nil)
+	if _, err := copyConv(t, src, dst, "repo", convX); err != nil {
+		t.Fatal(err)
+	}
+	c, err := planCopy(src, dst, "repo", convX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.run(); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if c.asided != 0 || c.asideDir != "" {
+		t.Errorf("asided %d into %q, want the first copy taken as the same", c.asided, c.asideDir)
+	}
+}
