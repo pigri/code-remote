@@ -1,7 +1,9 @@
 package session
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -177,10 +179,12 @@ func sameFile(f copyEntry) (bool, error) {
 		return false, err
 	case !dfi.Mode().IsRegular():
 		return false, nil
-	case !f.dropBridge && dfi.Size() != sfi.Size():
+	case f.dropBridge:
+		return sameFiltered(f.src, f.dst)
+	case dfi.Size() != sfi.Size():
 		return false, nil
 	}
-	a, err := content(f)
+	a, err := os.ReadFile(f.src)
 	if err != nil {
 		return false, err
 	}
@@ -415,35 +419,63 @@ var beforePublish = func(dst string) {}
 // to another profile leaves these lines out; the fork registers a new bridge.
 const bridgeType = "bridge-session"
 
-// dropBridgeLines is transcript data without its bridge-session lines. Every
-// other line, one that is not JSON included, is kept as it is.
-func dropBridgeLines(data []byte) []byte {
-	out := make([]byte, 0, len(data))
-	for len(data) > 0 {
-		line := data
-		if i := bytes.IndexByte(data, '\n'); i >= 0 {
-			line = data[:i+1]
+// bridgeMark is cheap to look for: a line without it cannot be a
+// bridge-session line, so only the few with it are parsed.
+var bridgeMark = []byte(bridgeType)
+
+// dropBridgeLines copies transcript r to w without its bridge-session lines.
+// Every other line, one that is not JSON included, is kept as it is.
+func dropBridgeLines(r io.Reader, w io.Writer) error {
+	br := bufio.NewReaderSize(r, 1<<16)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 && !isBridgeLine(line) {
+			if _, werr := w.Write(line); werr != nil {
+				return werr
+			}
 		}
-		data = data[len(line):]
-		var head struct {
-			Type string `json:"type"`
+		if err == io.EOF {
+			return nil
 		}
-		if json.Unmarshal(line, &head) == nil && head.Type == bridgeType {
-			continue
+		if err != nil {
+			return err
 		}
-		out = append(out, line...)
 	}
-	return out
 }
 
-// content is what copying f writes: its source, without bridge-session lines
-// when f is a transcript.
-func content(f copyEntry) ([]byte, error) {
-	data, err := os.ReadFile(f.src)
-	if err != nil || !f.dropBridge {
-		return data, err
+// isBridgeLine reports whether line is JSON whose type is bridge-session.
+func isBridgeLine(line []byte) bool {
+	if !bytes.Contains(line, bridgeMark) {
+		return false
 	}
-	return dropBridgeLines(data), nil
+	var head struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(line, &head) == nil && head.Type == bridgeType
+}
+
+// sameFiltered reports whether dst holds transcript src without its
+// bridge-session lines. Both are streamed through a hash.
+func sameFiltered(src, dst string) (bool, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return false, err
+	}
+	defer in.Close()
+	want := sha256.New()
+	if err := dropBridgeLines(in, want); err != nil {
+		return false, err
+	}
+	out, err := os.Open(dst)
+	if err != nil {
+		return false, err
+	}
+	defer out.Close()
+	got := sha256.New()
+	if _, err := io.Copy(got, out); err != nil {
+		return false, err
+	}
+	return bytes.Equal(want.Sum(nil), got.Sum(nil)), nil
 }
 
 // copyFile copies f with its mode. It writes a temp file beside f.dst and
@@ -462,10 +494,7 @@ func copyFile(f copyEntry) (created bool, err error) {
 	}
 	defer os.Remove(tmp.Name())
 	if f.dropBridge {
-		var data []byte
-		if data, err = content(f); err == nil {
-			_, err = tmp.Write(data)
-		}
+		err = dropBridgeLines(in, tmp)
 	} else {
 		_, err = io.Copy(tmp, in)
 	}
