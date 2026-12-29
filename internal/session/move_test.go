@@ -915,13 +915,14 @@ func TestFailedMoveLaunch(t *testing.T) {
 // account that owns it.
 const bridgeLine = `{"type":"bridge-session","sessionId":"s","bridgeSessionId":"cse_1","ownerAccountUuid":"a","ownerOrganizationUuid":"o"}` + "\n"
 
-func TestCopyConvDropsBridgeLinesFromTheTranscript(t *testing.T) {
+func TestCopyConvDropsOwnerLinesFromTheTranscript(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	log := filepath.Join("projects", "repo", convX+".jsonl")
-	user := `{"type":"user","message":{"content":"the word \"bridge-session\" in a message"}}` + "\n"
+	user := `{"type":"user","message":{"content":"the words \"bridge-session\" and \"session-owner\" in a message"}}` + "\n"
+	owner := `{"type":"session-owner","accountUuid":"a","organizationUuid":"o","via":"login","sessionId":"s"}` + "\n"
 	bad := "not json {\n"
 	last := `{"type":"assistant"}`
-	writeConv(t, src, convFiles{log: user + bridgeLine + bad + bridgeLine + last}, nil)
+	writeConv(t, src, convFiles{log: owner + user + bridgeLine + bad + owner + bridgeLine + last}, nil)
 	if _, err := copyConv(t, src, dst, "repo", convX); err != nil {
 		t.Fatal(err)
 	}

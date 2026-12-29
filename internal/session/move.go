@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -44,8 +45,8 @@ type convCopy struct {
 type copyEntry struct {
 	rel, src, dst string
 	mode          fs.FileMode
-	// dropBridge marks a transcript, copied without its bridge-session lines.
-	dropBridge bool
+	// dropOwner marks a transcript, copied without its owner lines (see ownerTypes).
+	dropOwner bool
 }
 
 // plainName reports whether name is one path element that stays where it is
@@ -141,9 +142,9 @@ func (c *convCopy) addDir(src, dst, rel string) error {
 }
 
 // addFile plans file rel of src for a target that lacks it, or has other
-// content or another type there, which is displaced. With dropBridge the file
-// is a transcript, copied without its bridge-session lines.
-func (c *convCopy) addFile(src, dst, rel string, dropBridge bool) error {
+// content or another type there, which is displaced. With dropOwner the file
+// is a transcript, copied without its owner lines.
+func (c *convCopy) addFile(src, dst, rel string, dropOwner bool) error {
 	from, to := filepath.Join(src, rel), filepath.Join(dst, rel)
 	sfi, err := os.Lstat(from)
 	if err != nil {
@@ -152,7 +153,7 @@ func (c *convCopy) addFile(src, dst, rel string, dropBridge bool) error {
 	if !sfi.Mode().IsRegular() {
 		return fmt.Errorf("not copying %s: not a regular file", rel)
 	}
-	f := copyEntry{rel: rel, src: from, dst: to, mode: sfi.Mode().Perm(), dropBridge: dropBridge}
+	f := copyEntry{rel: rel, src: from, dst: to, mode: sfi.Mode().Perm(), dropOwner: dropOwner}
 	if _, err := os.Lstat(to); !missing(err) {
 		same, err := sameFile(f)
 		if err != nil {
@@ -179,7 +180,7 @@ func sameFile(f copyEntry) (bool, error) {
 		return false, err
 	case !dfi.Mode().IsRegular():
 		return false, nil
-	case f.dropBridge:
+	case f.dropOwner:
 		return sameFiltered(f.src, f.dst)
 	case dfi.Size() != sfi.Size():
 		return false, nil
@@ -413,23 +414,20 @@ func (c *convCopy) run() (undo func(), err error) {
 // beforePublish runs just before copyFile puts a file in place; a test seam.
 var beforePublish = func(dst string) {}
 
-// bridgeType is the type of a transcript line that records a remote-control
-// bridge and the account that owns it. Claude resuming a transcript that holds
-// one owned by another account stops to ask which account to use, so a move
-// to another profile leaves these lines out; the fork registers a new bridge.
-const bridgeType = "bridge-session"
+// ownerTypes are the types of the transcript lines that name the account a
+// session belongs to: its owner, and the owner of its remote-control bridge.
+// Claude resuming a transcript whose owner is another account stops to ask
+// which account to use, so a move to another profile leaves these lines out;
+// the fork records its new owner itself.
+var ownerTypes = []string{"session-owner", "bridge-session"}
 
-// bridgeMark is cheap to look for: a line without it cannot be a
-// bridge-session line, so only the few with it are parsed.
-var bridgeMark = []byte(bridgeType)
-
-// dropBridgeLines copies transcript r to w without its bridge-session lines.
+// dropOwnerLines copies transcript r to w without its owner lines.
 // Every other line, one that is not JSON included, is kept as it is.
-func dropBridgeLines(r io.Reader, w io.Writer) error {
+func dropOwnerLines(r io.Reader, w io.Writer) error {
 	br := bufio.NewReaderSize(r, 1<<16)
 	for {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 && !isBridgeLine(line) {
+		if len(line) > 0 && !isOwnerLine(line) {
 			if _, werr := w.Write(line); werr != nil {
 				return werr
 			}
@@ -443,19 +441,24 @@ func dropBridgeLines(r io.Reader, w io.Writer) error {
 	}
 }
 
-// isBridgeLine reports whether line is JSON whose type is bridge-session.
-func isBridgeLine(line []byte) bool {
-	if !bytes.Contains(line, bridgeMark) {
+// isOwnerLine reports whether line is JSON whose type is one of ownerTypes.
+// Only a line that contains one of them as text is parsed.
+func isOwnerLine(line []byte) bool {
+	mentions := false
+	for _, t := range ownerTypes {
+		mentions = mentions || bytes.Contains(line, []byte(t))
+	}
+	if !mentions {
 		return false
 	}
 	var head struct {
 		Type string `json:"type"`
 	}
-	return json.Unmarshal(line, &head) == nil && head.Type == bridgeType
+	return json.Unmarshal(line, &head) == nil && slices.Contains(ownerTypes, head.Type)
 }
 
 // sameFiltered reports whether dst holds transcript src without its
-// bridge-session lines. Both are streamed through a hash.
+// owner lines. Both are streamed through a hash.
 func sameFiltered(src, dst string) (bool, error) {
 	in, err := os.Open(src)
 	if err != nil {
@@ -463,7 +466,7 @@ func sameFiltered(src, dst string) (bool, error) {
 	}
 	defer in.Close()
 	want := sha256.New()
-	if err := dropBridgeLines(in, want); err != nil {
+	if err := dropOwnerLines(in, want); err != nil {
 		return false, err
 	}
 	out, err := os.Open(dst)
@@ -493,8 +496,8 @@ func copyFile(f copyEntry) (created bool, err error) {
 		return false, err
 	}
 	defer os.Remove(tmp.Name())
-	if f.dropBridge {
-		err = dropBridgeLines(in, tmp)
+	if f.dropOwner {
+		err = dropOwnerLines(in, tmp)
 	} else {
 		_, err = io.Copy(tmp, in)
 	}
